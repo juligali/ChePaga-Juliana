@@ -1,15 +1,15 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import {
   View, Text, ScrollView, TouchableOpacity, StyleSheet, TextInput, Modal, PanResponder, Animated, Dimensions, Alert, RefreshControl, ActivityIndicator, Keyboard, ImageBackground, Platform,
 } from 'react-native';
 import PagerView from '@/components/PagerViewCompat';
 import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { Image } from 'expo-image';
 import ConfirmPopup from '@/components/ConfirmPopup';
 import { useGruposStore, Moneda } from '@/store/useGruposStore';
 import { useUserStore } from '@/store/useUserStore';
 import GraficoCircular from '@/components/GraficoCircular';
-import { File, Paths } from 'expo-file-system/next';
 import { StorageAccessFramework, readAsStringAsync, writeAsStringAsync } from 'expo-file-system/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Sharing from 'expo-sharing';
@@ -17,10 +17,14 @@ import * as Print from 'expo-print';
 import { supabase } from '@/lib/supabase';
 import { needsRatesFetch, fetchRatesMap } from '@/lib/ratesCache';
 import { useAmistadStore } from '@/store/useAmistadStore';
-import { getSignedUrl } from '@/lib/ticketImage';
-import { Image } from 'expo-image';
+import { getSignedUrl, deleteTicket, uploadTicket, type ImagenElegida } from '@/lib/ticketImage';
+import ZoomableImage from '@/components/ZoomableImage';
 import InvitarSheet from '@/components/InvitarSheet';
 import { CHEPAGA_LOGO_DATA_URI } from '@/constants/logoBase64';
+import ImageSourceModal from '@/components/ImageSourceModal';
+import { useImagePicker } from '@/hooks/useImagePicker';
+import { firstName, firstNameOr } from '@/lib/displayName';
+import { calcularBalanceGrupo, calcularTransferenciasMinimas } from '@/lib/balances';
 
 const BG = require('@/assets/images/bg.png');
 
@@ -40,7 +44,7 @@ const MONEDAS_DISPONIBLES: Moneda[] = [
 ];
 
 
-type Gasto = { id: string; nombre: string; pagador: string; pagador_id: string; fecha: string; monto: number; participantes: string[]; participantesData: { id: string; nombre: string }[]; moneda: string; fotoPath: string | null };
+type Gasto = { id: string; nombre: string; pagador: string; pagador_id: string; fecha: string; monto: number; participantes: string[]; participantesData: { id: string; nombre: string }[]; moneda: string; fotoPath: string | null; categoria: string };
 
 function formatearFecha(iso: string): string {
   const d = new Date(iso);
@@ -48,67 +52,11 @@ function formatearFecha(iso: string): string {
   return `${d.getDate()} ${meses[d.getMonth()]}, ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-type MiembroRef = { user_id: string; nombre: string };
+type MiembroRef = { user_id: string; nombre: string; es_admin?: boolean; color?: string };
 
-// Saldos por identidad estable (user_id) para que un cambio de nombre no parta a
-// una persona en dos. Se devuelve igual { nombre, monto } con el nombre canónico
-// del miembro, así el resto de la pantalla (que matchea por nombre) no cambia.
-function calcularBalance(gastos: Gasto[], monedas: Moneda[], pagos: { de: string; a: string; monto: number }[] = [], miembros: MiembroRef[] = []) {
-  const monedasMap: Record<string, Moneda> = {};
-  for (const m of monedas) monedasMap[m.codigo] = m;
-
-  const nombreToId: Record<string, string> = {};
-  const idToNombre: Record<string, string> = {};
-  for (const m of miembros) { if (m.nombre) nombreToId[m.nombre] = m.user_id; if (m.user_id) idToNombre[m.user_id] = m.nombre; }
-  for (const g of gastos) {
-    if (g.pagador_id && g.pagador && !idToNombre[g.pagador_id]) idToNombre[g.pagador_id] = g.pagador;
-    if (g.pagador && !nombreToId[g.pagador]) nombreToId[g.pagador] = g.pagador_id || '';
-    for (const p of g.participantesData ?? []) {
-      if (p.id && p.nombre && !idToNombre[p.id]) idToNombre[p.id] = p.nombre;
-      if (p.nombre && !nombreToId[p.nombre]) nombreToId[p.nombre] = p.id || '';
-    }
-  }
-  const idDe = (nombre?: string, id?: string) =>
-    (id && id.length ? id : (nombre ? (nombreToId[nombre] || `n:${nombre}`) : 'desconocido'));
-  const nombreDe = (id: string) => idToNombre[id] || (id.startsWith('n:') ? id.slice(2) : id);
-
-  const saldos: Record<string, number> = {};
-  for (const g of gastos) {
-    const tasa = monedasMap[g.moneda]?.tasaARS ?? 1;
-    const montoARS = g.monto * tasa;
-    const partIds = (g.participantesData?.length ? g.participantesData.map(p => idDe(p.nombre, p.id)) : g.participantes.map(n => idDe(n)));
-    const parte = partIds.length ? montoARS / partIds.length : 0;
-    const payerId = idDe(g.pagador, g.pagador_id);
-    saldos[payerId] = (saldos[payerId] ?? 0) + montoARS;
-    for (const pid of partIds) saldos[pid] = (saldos[pid] ?? 0) - parte;
-  }
-  for (const p of pagos) {
-    const deId = idDe(p.de);
-    const aId = idDe(p.a);
-    saldos[deId] = (saldos[deId] ?? 0) + p.monto;
-    saldos[aId] = (saldos[aId] ?? 0) - p.monto;
-  }
-  return Object.entries(saldos).map(([id, monto]) => ({ nombre: nombreDe(id), monto: Math.round(monto) }));
-}
-
-function calcularDeudas(gastos: Gasto[], monedas: Moneda[], pagos: { de: string; a: string; monto: number }[] = [], miembros: MiembroRef[] = []) {
-  const saldos = calcularBalance(gastos, monedas, pagos, miembros);
-  const deudores = saldos.filter(s => s.monto < 0).sort((a, b) => a.monto - b.monto);
-  const acreedores = saldos.filter(s => s.monto > 0).sort((a, b) => b.monto - a.monto);
-  const deudas: { de: string; a: string; monto: number }[] = [];
-  const d = deudores.map(x => ({ ...x }));
-  const a = acreedores.map(x => ({ ...x }));
-  let i = 0, j = 0;
-  while (i < d.length && j < a.length) {
-    const pago = Math.min(-d[i].monto, a[j].monto);
-    deudas.push({ de: d[i].nombre, a: a[j].nombre, monto: Math.round(pago) });
-    d[i].monto += pago;
-    a[j].monto -= pago;
-    if (Math.abs(d[i].monto) < 1) i++;
-    if (Math.abs(a[j].monto) < 1) j++;
-  }
-  return deudas;
-}
+const MIEMBROS_VACIOS: MiembroRef[] = [];
+const ADMINISTRADORES_VACIOS: string[] = [];
+const MONEDAS_DEFAULT: Moneda[] = [{ codigo: 'ARS', nombre: 'Peso argentino', simbolo: '$', tasaARS: 1 }];
 
 const titulos = [
   'El que siempre invita',
@@ -128,18 +76,20 @@ export default function DetalleGrupoScreen() {
   const pausarGrupo = useGruposStore(s => s.pausarGrupo);
   const reanudarGrupo = useGruposStore(s => s.reanudarGrupo);
   const salirGrupo = useGruposStore(s => s.salirGrupo);
+  const eliminarGrupo = useGruposStore(s => s.eliminarGrupo);
   const actualizarMonedas = useGruposStore(s => s.actualizarMonedas);
   const hacerAdmin = useGruposStore(s => s.hacerAdmin);
   const quitarAdmin = useGruposStore(s => s.quitarAdmin);
+  const eliminarMiembro = useGruposStore(s => s.eliminarMiembro);
   const actualizarRanking = useGruposStore(s => s.actualizarRanking);
   const grupoPausado = useGruposStore(s => s.grupos.find(g => g.id === id)?.activo === false);
 
   const userId = useUserStore(s => s.id);
   const miNombre = useUserStore(s => s.nombre);
   const guardarPresupuestoDB = useGruposStore(s => s.guardarPresupuesto);
-  const miembrosGrupo = grupo?.miembros ?? [];
-  const monedas = grupo?.monedas ?? [{ codigo: 'ARS', nombre: 'Peso argentino', simbolo: '$', tasaARS: 1 }];
-  const administradores = grupo?.administradores ?? [];
+  const miembrosGrupo = grupo?.miembros ?? MIEMBROS_VACIOS;
+  const monedas = grupo?.monedas ?? MONEDAS_DEFAULT;
+  const administradores = grupo?.administradores ?? ADMINISTRADORES_VACIOS;
   const esAdmin = miembrosGrupo.some(m => m.user_id === userId && m.es_admin) || (!!miNombre && administradores.includes(miNombre));
   const esCreador = grupo?.creador_id === userId;
   const rankingActivo = grupo?.rankingActivo !== false;
@@ -152,6 +102,7 @@ export default function DetalleGrupoScreen() {
   const eliminarAmigo = useAmistadStore(s => s.eliminarAmigo);
 
   const [gastos, setGastos] = useState<Gasto[]>([]);
+  const [gastosVisibles, setGastosVisibles] = useState(20);
   const [ticketUrl, setTicketUrl] = useState<string | null>(null);
   const [ticketVisible, setTicketVisible] = useState(false);
   const [ticketCargando, setTicketCargando] = useState(false);
@@ -169,12 +120,28 @@ export default function DetalleGrupoScreen() {
   const [pagosPendientesLocal, setPagosPendientesLocal] = useState<{ de: string; a: string }[]>([]);
   const [cargando, setCargando] = useState(true);
   const [refrescando, setRefrescando] = useState(false);
+  const [gastoDetalle, setGastoDetalle] = useState<Gasto | null>(null);
+  const [gastoAEliminar, setGastoAEliminar] = useState<Gasto | null>(null);
+  const [eliminandoGasto, setEliminandoGasto] = useState(false);
+  const [miembroAEliminar, setMiembroAEliminar] = useState<MiembroRef | null>(null);
+  const [eliminandoMiembro, setEliminandoMiembro] = useState(false);
+
+  const abrirTicketDesdeDetalle = (path: string) => {
+    setGastoDetalle(null);
+    setTimeout(() => {
+      abrirTicket(path);
+    }, 350);
+  };
 
   const cargarDatos = useCallback(async (esRefresh = false) => {
     if (!id) return;
     if (esRefresh) setRefrescando(true); else setCargando(true);
     const [{ data: gastosData }, { data: pagosData }, { data: pendientesData }] = await Promise.all([
-      supabase.from('gastos').select('*').eq('grupo_id', id).order('fecha', { ascending: false }),
+      supabase
+        .from('gastos')
+        .select('id,nombre,pagador_nombre,pagador_id,fecha,created_at,monto,participantes,moneda,foto_path,categoria')
+        .eq('grupo_id', id)
+        .order('fecha', { ascending: false }),
       supabase.from('pagos').select('de_nombre, a_nombre, monto').eq('grupo_id', id),
       supabase.from('notificaciones').select('data').eq('tipo', 'pago_pendiente').eq('sender_id', userId ?? '').eq('leida', false),
     ]);
@@ -190,6 +157,7 @@ export default function DetalleGrupoScreen() {
         typeof p === 'string' ? { id: '', nombre: p } : { id: p.user_id ?? '', nombre: p.nombre ?? '' }),
       moneda: g.moneda,
       fotoPath: g.foto_path ?? null,
+      categoria: g.categoria ?? '',
     })));
     if (pagosData) setPagosDB(pagosData.map((p: any) => ({ de: p.de_nombre, a: p.a_nombre, monto: p.monto })));
     if (pendientesData) {
@@ -202,19 +170,23 @@ export default function DetalleGrupoScreen() {
   }, [id, userId]);
 
   useFocusEffect(useCallback(() => {
+    setGastosVisibles(20);
     cargarDatos();
     if (userId) {
       cargarAmigos(userId);
       cargarSolicitudesEnviadas(userId);
     }
-  }, [cargarDatos, userId]));
+  }, [cargarAmigos, cargarDatos, cargarSolicitudesEnviadas, userId]));
 
   useEffect(() => {
     if (grupo?.presupuesto != null) setPresupuesto(grupo.presupuesto);
   }, [grupo?.presupuesto]);
 
-  const monedasMap: Record<string, Moneda> = {};
-  for (const m of monedas) monedasMap[m.codigo] = m;
+  const monedasMap = useMemo(() => {
+    const mapa: Record<string, Moneda> = {};
+    for (const m of monedas) mapa[m.codigo] = m;
+    return mapa;
+  }, [monedas]);
   const tieneVariasMonedas = monedas.length > 1;
 
   const [tabActivo, setTabActivo] = useState('Gastos');
@@ -245,7 +217,7 @@ export default function DetalleGrupoScreen() {
   });
   const [popupEliminarAmigo, setPopupEliminarAmigo] = useState<{ visible: boolean; amistadId: string; amigoUserId: string; amigoNombre: string } | null>(null);
   const [menuVisible, setMenuVisible] = useState(false);
-  const [popupConfirm, setPopupConfirm] = useState<{ visible: boolean; accion: 'salir' | 'pausar' | null }>({ visible: false, accion: null });
+  const [popupConfirm, setPopupConfirm] = useState<{ visible: boolean; accion: 'salir' | 'pausar' | 'eliminarGrupo' | null }>({ visible: false, accion: null });
   const [presupuesto, setPresupuesto] = useState<number | null>(grupo?.presupuesto ?? null);
   const [inputPresupuesto, setInputPresupuesto] = useState('');
   const [editandoPresupuesto, setEditandoPresupuesto] = useState(false);
@@ -261,6 +233,51 @@ export default function DetalleGrupoScreen() {
   const [tasasModo, setTasasModo] = useState<Record<string, 'auto' | 'manual'>>({});
   const [monedaHistorial, setMonedaHistorial] = useState('ARS');
   const [exportModalVisible, setExportModalVisible] = useState(false);
+  const [configFoto, setConfigFoto] = useState<ImagenElegida | null>(null);
+  const [configFotoUrl, setConfigFotoUrl] = useState<string | null>(null);
+  const [configFotoPath, setConfigFotoPath] = useState<string | null>(null);
+  const [configFotoQuitada, setConfigFotoQuitada] = useState(false);
+  const [configFotoPickerEnCurso, setConfigFotoPickerEnCurso] = useState(false);
+
+  const handleConfigFotoElegida = useCallback((imagen: ImagenElegida) => {
+    setConfigFoto(imagen);
+    setConfigFotoUrl(imagen.uri);
+    setConfigFotoQuitada(false);
+    setErrorConfig('');
+  }, []);
+
+  const {
+    sourceModalVisible: configFotoSourceModalVisible,
+    setSourceModalVisible: setConfigFotoSourceModalVisible,
+    pedirImagen: pedirConfigFoto,
+    pickerActivo: configFotoPickerActivo,
+    permisoDenegado: configFotoPermisoDenegado,
+    setPermisoDenegado: setConfigFotoPermisoDenegado,
+  } = useImagePicker(handleConfigFotoElegida);
+
+  const abrirConfigFotoOpciones = () => {
+    setConfigVisible(false);
+    setTimeout(() => setConfigFotoSourceModalVisible(true), 350);
+  };
+
+  const cerrarConfigFotoOpciones = () => {
+    setConfigFotoSourceModalVisible(false);
+    setTimeout(() => setConfigVisible(true), 350);
+  };
+
+  const pedirConfigFotoDesdeConfig = (origen: 'camara' | 'galeria') => {
+    setConfigFotoPickerEnCurso(true);
+    pedirConfigFoto(origen);
+  };
+
+  useEffect(() => {
+    if (!configFotoPickerEnCurso || configFotoSourceModalVisible || configFotoPickerActivo) return;
+    const timer = setTimeout(() => {
+      setConfigVisible(true);
+      setConfigFotoPickerEnCurso(false);
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [configFotoPickerEnCurso, configFotoPickerActivo, configFotoSourceModalVisible]);
 
   // En Android guarda el archivo en la carpeta que elija el usuario (descarga real).
   // En iOS abre la hoja de compartir, cuyo "Guardar en Archivos" es la descarga nativa.
@@ -295,33 +312,9 @@ export default function DetalleGrupoScreen() {
     }
     // iOS: esperar a que el modal de exportar termine de cerrarse antes de presentar
     // la hoja de compartir. Si se presenta mientras el modal se está cerrando, iOS
-    // descarta la presentación y no aparece nada (el CSV "no se descarga").
+    // puede descartar la presentación.
     if (Platform.OS === 'ios') await new Promise(r => setTimeout(r, 500));
     await Sharing.shareAsync(fileUri, { mimeType, dialogTitle: 'Guardar o compartir' });
-  };
-
-  const exportarCSV = async () => {
-    setExportModalVisible(false);
-    if (Platform.OS !== 'android' && !(await Sharing.isAvailableAsync())) {
-      mostrarPopup('ℹ️', 'No disponible', 'La exportación está disponible en la app móvil.');
-      return;
-    }
-    try {
-      const gastosGrupo = gastos;
-      const filas = [
-        ['Nombre', 'Pagador', 'Fecha', 'Monto', 'Moneda', 'Participantes'],
-        ...gastosGrupo.map(g => [g.nombre, g.pagador, g.fecha, String(g.monto), g.moneda, g.participantes.join(' - ')]),
-      ];
-      const csv = filas.map(f => f.map(v => `"${v}"`).join(',')).join('\n');
-      const fileName = `${nombre ?? 'grupo'}_gastos.csv`;
-      const file = new File(Paths.cache, fileName);
-      if (file.exists) file.delete();
-      file.create();
-      file.write(csv);
-      await guardarArchivo(file.uri, fileName, 'text/csv', csv, 'utf8');
-    } catch (e) {
-      Alert.alert('Error CSV', String(e));
-    }
   };
 
   const exportarPDF = async () => {
@@ -332,12 +325,12 @@ export default function DetalleGrupoScreen() {
     }
     try {
       const gastosGrupo = gastos;
-      const balancePDF = calcularBalance(gastosGrupo, monedas, [], miembrosGrupo);
-      const deudasPDF = calcularDeudas(gastosGrupo, monedas, [], miembrosGrupo);
+      const balancePDF = calcularBalanceGrupo(gastosGrupo, monedas, [], miembrosGrupo);
+      const deudasPDF = calcularTransferenciasMinimas(gastosGrupo, monedas, [], miembrosGrupo);
       const totalARS = gastosGrupo.reduce((acc, g) => acc + g.monto * (monedasMap[g.moneda]?.tasaARS ?? 1), 0);
-      const filasGastos = gastosGrupo.map(g => `<tr><td>${g.nombre}</td><td>${g.pagador}</td><td>${g.fecha}</td><td class="amount">${g.moneda !== 'ARS' ? `${g.moneda} ${g.monto.toLocaleString('es-AR')}` : `$${g.monto.toLocaleString('es-AR')}`}</td><td>${g.participantes.join(', ')}</td></tr>`).join('');
-      const filasBalance = balancePDF.map(b => `<tr><td>${b.nombre}</td><td style="text-align:right"><span class="pill ${b.monto >= 0 ? 'pos' : 'neg'}">${b.monto >= 0 ? '+' : '−'}$${Math.abs(b.monto).toLocaleString('es-AR')}</span></td></tr>`).join('');
-      const filasDeudas = deudasPDF.map(d => `<tr><td><strong>${d.de}</strong></td><td class="arrow">→</td><td><strong>${d.a}</strong></td><td class="amount">$${d.monto.toLocaleString('es-AR')}</td></tr>`).join('');
+      const filasGastos = gastosGrupo.map(g => `<tr><td>${g.nombre}</td><td>${firstNameOr(g.pagador)}</td><td>${g.fecha}</td><td class="amount">${g.moneda !== 'ARS' ? `${g.moneda} ${g.monto.toLocaleString('es-AR')}` : `$${g.monto.toLocaleString('es-AR')}`}</td><td>${g.participantes.map(p => firstNameOr(p)).join(', ')}</td></tr>`).join('');
+      const filasBalance = balancePDF.map(b => `<tr><td>${firstNameOr(b.nombre)}</td><td style="text-align:right"><span class="pill ${b.monto >= 0 ? 'pos' : 'neg'}">${b.monto >= 0 ? '+' : '−'}$${Math.abs(b.monto).toLocaleString('es-AR')}</span></td></tr>`).join('');
+      const filasDeudas = deudasPDF.map(d => `<tr><td><strong>${firstNameOr(d.de)}</strong></td><td class="arrow">→</td><td><strong>${firstNameOr(d.a)}</strong></td><td class="amount">$${d.monto.toLocaleString('es-AR')}</td></tr>`).join('');
       const seccionDeudas = deudasPDF.length > 0
         ? `<div class="card"><table><thead><tr><th>De</th><th></th><th>A</th><th style="text-align:right">Monto</th></tr></thead><tbody>${filasDeudas}</tbody></table></div>`
         : `<div class="saldado">✅ ¡Todo saldado! No hay deudas pendientes.</div>`;
@@ -379,6 +372,10 @@ export default function DetalleGrupoScreen() {
     setTasasInput(inputs);
     setTasasModo(modos);
     setRankingEditando(rankingActivo);
+    setConfigFoto(null);
+    setConfigFotoPath(grupo?.fotoPath ?? null);
+    setConfigFotoUrl(grupo?.fotoUrl ?? null);
+    setConfigFotoQuitada(false);
     setAgregarMonedaOpen(false);
     setErrorConfig('');
     setMenuVisible(false);
@@ -415,7 +412,14 @@ export default function DetalleGrupoScreen() {
     setMonedasEditando(prev => prev.filter(m => m.codigo !== codigo));
   };
 
-  const guardarConfig = () => {
+  const quitarConfigFoto = () => {
+    setConfigFoto(null);
+    setConfigFotoUrl(null);
+    setConfigFotoQuitada(true);
+    setErrorConfig('');
+  };
+
+  const guardarConfig = async () => {
     for (const m of monedasEditando) {
       if (m.codigo !== 'ARS' && tasasModo[m.codigo] === 'manual') {
         const tasa = Number(tasasInput[m.codigo]);
@@ -425,14 +429,34 @@ export default function DetalleGrupoScreen() {
         }
       }
     }
+    if (configFoto && (!id || !userId)) {
+      setErrorConfig('No se pudo guardar la foto del grupo. Volve a iniciar sesion e intentalo de nuevo.');
+      return;
+    }
     const guardadas = monedasEditando.map(m => ({
       ...m,
       tasaARS: m.codigo === 'ARS' ? 1 : Number(tasasInput[m.codigo]),
       tasaAuto: m.codigo !== 'ARS' ? tasasModo[m.codigo] !== 'manual' : undefined,
     }));
+    let fotoPathFinal = configFotoQuitada ? null : configFotoPath;
+    if (configFoto && id && userId) {
+      const subida = await uploadTicket(userId, id, configFoto.base64);
+      if (!subida) {
+        setErrorConfig('No se pudo subir la foto del grupo. Intentalo de nuevo.');
+        return;
+      }
+      fotoPathFinal = subida;
+    }
+    const guardadasConFoto = guardadas.map((m, index) => {
+      const { fotoPath: _fotoPath, ...monedaSinFoto } = m;
+      return index === 0 && fotoPathFinal ? { ...monedaSinFoto, fotoPath: fotoPathFinal } : monedaSinFoto;
+    });
     if (id) {
-      actualizarMonedas(id, guardadas);
+      await actualizarMonedas(id, guardadasConFoto);
       actualizarRanking(id, rankingEditando);
+    }
+    if (configFotoPath && configFotoPath !== fotoPathFinal) {
+      deleteTicket(configFotoPath);
     }
     if (!rankingEditando && tabActivo === 'Ranking') {
       setTabActivo(TABS[balanceIndex]);
@@ -442,8 +466,8 @@ export default function DetalleGrupoScreen() {
     mostrarPopup('✅', '¡Configuración guardada!', 'Los cambios fueron aplicados al grupo.');
   };
 
-  const balance = calcularBalance(gastos, monedas, pagosDB, miembrosGrupo);
-  const deudas = calcularDeudas(gastos, monedas, pagosDB, miembrosGrupo);
+  const balance = useMemo(() => calcularBalanceGrupo(gastos, monedas, pagosDB, miembrosGrupo), [gastos, miembrosGrupo, monedas, pagosDB]);
+  const deudas = useMemo(() => calcularTransferenciasMinimas(gastos, monedas, pagosDB, miembrosGrupo), [gastos, miembrosGrupo, monedas, pagosDB]);
   const rankingIndex = TABS.indexOf('Ranking');
   const balanceIndex = TABS.indexOf('Balance');
 
@@ -461,8 +485,11 @@ export default function DetalleGrupoScreen() {
     pagerRef.current?.setPage(index);
   };
 
-  const maxMonto = Math.max(...balance.map(b => Math.abs(b.monto)), 1);
-  const totalGastado = gastos.reduce((sum: number, g: Gasto) => sum + g.monto * (monedasMap[g.moneda]?.tasaARS ?? 1), 0);
+  const maxMonto = useMemo(() => Math.max(...balance.map(b => Math.abs(b.monto)), 1), [balance]);
+  const totalGastado = useMemo(
+    () => gastos.reduce((sum: number, g: Gasto) => sum + g.monto * (monedasMap[g.moneda]?.tasaARS ?? 1), 0),
+    [gastos, monedasMap]
+  );
   const porcentajeGastado = presupuesto ? Math.min((totalGastado / presupuesto) * 100, 100) : 0;
   const sobrepasa = presupuesto ? totalGastado > presupuesto : false;
 
@@ -499,6 +526,71 @@ export default function DetalleGrupoScreen() {
     m => !monedasEditando.some(e => e.codigo === m.codigo)
   );
 
+  // Solo el pagador del gasto o un admin del grupo pueden editar/eliminar.
+  const puedeModificarGasto = (g: Gasto) => !grupoPausado && (g.pagador_id === userId || esAdmin);
+
+  const handleEditarGasto = (g: Gasto) => {
+    router.push({
+      pathname: '/agregar-gasto',
+      params: {
+        modo: 'editar',
+        gastoId: g.id,
+        grupoId: id ?? '',
+        nombreGasto: g.nombre,
+        monto: String(g.monto),
+        moneda: g.moneda,
+        categoria: g.categoria,
+        pagadorId: g.pagador_id,
+        pagadorNombre: g.pagador,
+        participantes: JSON.stringify(g.participantesData.map(p => ({ user_id: p.id, nombre: p.nombre }))),
+        fotoPath: g.fotoPath ?? '',
+      },
+    });
+  };
+
+  const handleEliminarGasto = async () => {
+    const g = gastoAEliminar;
+    if (!g || eliminandoGasto) return;
+    setEliminandoGasto(true);
+    const { error } = await supabase.from('gastos').delete().eq('id', g.id);
+    setEliminandoGasto(false);
+    if (error) {
+      setGastoAEliminar(null);
+      mostrarPopup('❌', 'Error', 'No se pudo eliminar el gasto. Intentá de nuevo.');
+      return;
+    }
+    if (g.fotoPath) deleteTicket(g.fotoPath); // borrado del comprobante en segundo plano
+    setGastos(prev => prev.filter(x => x.id !== g.id));
+    setGastoAEliminar(null);
+    mostrarPopup('🗑️', 'Gasto eliminado', `"${g.nombre}" fue eliminado y los balances se actualizaron.`);
+  };
+
+  // Un admin puede expulsar a cualquier miembro (incluido otro admin), menos al
+  // creador del grupo y menos a sí mismo (para eso está "Salir del grupo").
+  const puedeEliminarMiembro = (m: MiembroRef) =>
+    esAdmin && !grupoPausado && m.user_id !== userId && m.user_id !== grupo?.creador_id;
+
+  const handleEliminarMiembro = async () => {
+    const m = miembroAEliminar;
+    if (!m || eliminandoMiembro || !id) return;
+    setEliminandoMiembro(true);
+    const ok = await eliminarMiembro(id, m.user_id);
+    if (ok) {
+      await supabase.from('notificaciones').insert({
+        user_id: m.user_id,
+        sender_id: userId,
+        tipo: 'removido_grupo',
+        titulo: 'Te quitaron de un grupo',
+        mensaje: `Un administrador te quitó del grupo "${nombre ?? ''}".`,
+        data: { grupo_id: id, grupo_nombre: nombre },
+      });
+    }
+    setEliminandoMiembro(false);
+    setMiembroAEliminar(null);
+    if (ok) mostrarPopup('👋', 'Miembro eliminado', `${firstNameOr(m.nombre)} ya no forma parte del grupo.`);
+    else mostrarPopup('❌', 'Error', 'No se pudo eliminar al miembro. Intentá de nuevo.');
+  };
+
   const handleMarcarPagado = async (item: { de: string; a: string; monto: number }) => {
     const acreedorMiembro = miembrosGrupo.find(m => m.nombre === item.a);
     const deudorMiembro = miembrosGrupo.find(m => m.nombre === item.de);
@@ -508,7 +600,7 @@ export default function DetalleGrupoScreen() {
       sender_id: userId,
       tipo: 'pago_pendiente',
       titulo: 'Confirmación de pago',
-      mensaje: `${item.de} dice que te pagó $${item.monto.toLocaleString('es-AR')} en ${nombre ?? 'el grupo'}. ¿Confirmás?`,
+      mensaje: `${firstNameOr(item.de)} dice que te pagó $${item.monto.toLocaleString('es-AR')} en ${nombre ?? 'el grupo'}. ¿Confirmás?`,
       data: {
         grupo_id: id,
         grupo_nombre: nombre,
@@ -520,7 +612,7 @@ export default function DetalleGrupoScreen() {
     });
     if (error) { mostrarPopup('❌', 'Error', 'No se pudo enviar el aviso. Asegurate de tener conexión.'); return; }
     setPagosPendientesLocal(prev => [...prev, { de: item.de, a: item.a }]);
-    mostrarPopup('⏳', 'Pago enviado', `Le avisamos a ${item.a} que ${item.de} le pagó. Esperá su confirmación.`);
+    mostrarPopup('⏳', 'Pago enviado', `Le avisamos a ${firstNameOr(item.a)} que ${firstNameOr(item.de)} le pagó. Esperá su confirmación.`);
   };
 
   return (
@@ -532,7 +624,14 @@ export default function DetalleGrupoScreen() {
           <TouchableOpacity onPress={() => router.canGoBack() ? router.back() : router.replace('/(tabs)/grupos')} style={styles.backBtn}>
             <Ionicons name="chevron-back" size={22} color="rgba(255,255,255,0.8)" />
           </TouchableOpacity>
-          <Text style={styles.title} numberOfLines={1}>{emoji}  {nombre ?? 'Grupo'}</Text>
+          <View style={styles.titleWrap}>
+            {grupo?.fotoUrl ? (
+              <Image source={{ uri: grupo.fotoUrl }} style={styles.headerPhoto} contentFit="cover" />
+            ) : (
+              <Text style={styles.titleEmoji}>{emoji}</Text>
+            )}
+            <Text style={styles.title} numberOfLines={1}>{nombre ?? 'Grupo'}</Text>
+          </View>
           <TouchableOpacity onPress={() => setMenuVisible(!menuVisible)} style={styles.menuBtn}>
             <Text style={styles.menuIcon}>⋯</Text>
           </TouchableOpacity>
@@ -561,6 +660,11 @@ export default function DetalleGrupoScreen() {
                   <TouchableOpacity style={styles.menuItem} onPress={() => { setMenuVisible(false); setPopupConfirm({ visible: true, accion: 'pausar' }); }}>
                     <Text style={styles.menuItemEmoji}>{grupoPausado ? '▶️' : '⏸️'}</Text>
                     <Text style={styles.menuItemText}>{grupoPausado ? 'Reanudar grupo' : 'Pausar grupo'}</Text>
+                  </TouchableOpacity>
+                  <View style={styles.menuSeparador} />
+                  <TouchableOpacity style={styles.menuItem} onPress={() => { setMenuVisible(false); setPopupConfirm({ visible: true, accion: 'eliminarGrupo' }); }}>
+                    <Text style={styles.menuItemEmoji}>🗑️</Text>
+                    <Text style={[styles.menuItemText, { color: '#FF4D4D' }]}>Eliminar grupo</Text>
                   </TouchableOpacity>
                   <View style={styles.menuSeparador} />
                 </>
@@ -637,10 +741,10 @@ export default function DetalleGrupoScreen() {
                         <Text style={styles.avatarLetra}>{item.de[0]}</Text>
                       </View>
                       <View style={styles.cardInfo}>
-                        <Text style={styles.cardTitulo}>{item.de} → {item.a}</Text>
+                        <Text style={styles.cardTitulo}>{firstNameOr(item.de)} → {firstNameOr(item.a)}</Text>
                         <View style={styles.debeRow}>
                           <Text style={styles.debeText}>
-                            {item.de} debe transferirle ${item.monto.toLocaleString('es-AR')} a {item.a}
+                            {firstNameOr(item.de)} debe transferirle ${item.monto.toLocaleString('es-AR')} a {firstNameOr(item.a)}
                           </Text>
                         </View>
                         {tieneVariasMonedas && (
@@ -666,7 +770,7 @@ export default function DetalleGrupoScreen() {
                           </View>
                         )}
                         {esAcreedor && (
-                          <TouchableOpacity style={styles.recordatorioBtn} onPress={() => mostrarPopup('🔔', '¡Recordatorio enviado!', `Le avisamos a ${item.de} que te debe $${item.monto.toLocaleString('es-AR')}.`)}>
+                          <TouchableOpacity style={styles.recordatorioBtn} onPress={() => mostrarPopup('🔔', '¡Recordatorio enviado!', `Le avisamos a ${firstNameOr(item.de)} que te debe $${item.monto.toLocaleString('es-AR')}.`)}>
                             <Text style={styles.recordatorioText}>🔔  Enviar Recordatorio</Text>
                           </TouchableOpacity>
                         )}
@@ -732,27 +836,27 @@ export default function DetalleGrupoScreen() {
               : gastos.length === 0
                 ? <View style={styles.card}><Text style={{ textAlign: 'center', color: 'rgba(255,255,255,0.45)' }}>No hay gastos todavía.</Text></View>
                 : null}
-            {gastos.map((g) => {
+            {gastos.slice(0, gastosVisibles).map((g) => {
               const monedaOrigen = monedasMap[g.moneda] ?? { simbolo: '$', tasaARS: 1 };
               const monedaDestino = monedasMap[monedaHistorial] ?? { simbolo: '$', tasaARS: 1 };
               const montoMostrado = (g.monto * monedaOrigen.tasaARS) / monedaDestino.tasaARS;
               return (
                 <View key={g.id} style={styles.card}>
-                  <View style={styles.cardRow}>
+                  <TouchableOpacity style={styles.cardRow} activeOpacity={0.82} onPress={() => setGastoDetalle(g)}>
                     <View style={styles.cardInfo}>
                       <Text style={styles.cardTitulo}>{g.nombre}</Text>
-                      <Text style={styles.cardSub}>{g.pagador} pagó</Text>
+                      <Text style={styles.cardSub}>{firstNameOr(g.pagador)} pagó</Text>
                       <Text style={styles.cardFecha}>{g.fecha}. Dividido entre {g.participantes.length}</Text>
                       <View style={styles.chips}>
                         {g.participantes.map((p) => (
-                          <View key={p} style={styles.chip}><Text style={styles.chipText}>{p}</Text></View>
+                          <View key={p} style={styles.chip}><Text style={styles.chipText}>{firstNameOr(p)}</Text></View>
                         ))}
                       </View>
                       {g.fotoPath && (
-                        <TouchableOpacity style={styles.ticketLink} onPress={() => abrirTicket(g.fotoPath!)}>
+                        <View style={styles.ticketLink}>
                           <Ionicons name="receipt-outline" size={14} color="#4A9EFF" />
-                          <Text style={styles.ticketLinkText}>Ver comprobante</Text>
-                        </TouchableOpacity>
+                          <Text style={styles.ticketLinkText}>Con comprobante</Text>
+                        </View>
                       )}
                     </View>
                     <View style={{ alignItems: 'flex-end' }}>
@@ -765,10 +869,27 @@ export default function DetalleGrupoScreen() {
                         </View>
                       )}
                     </View>
-                  </View>
+                  </TouchableOpacity>
+                  {puedeModificarGasto(g) && (
+                    <View style={styles.gastoAcciones}>
+                      <TouchableOpacity style={styles.gastoAccionBtn} onPress={() => handleEditarGasto(g)}>
+                        <Ionicons name="create-outline" size={15} color="#4A9EFF" />
+                        <Text style={styles.gastoAccionText}>Editar</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity style={styles.gastoAccionBtn} onPress={() => setGastoAEliminar(g)}>
+                        <Ionicons name="trash-outline" size={15} color="#FF6B6B" />
+                        <Text style={[styles.gastoAccionText, { color: '#FF6B6B' }]}>Eliminar</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
                 </View>
               );
             })}
+            {gastos.length > gastosVisibles && (
+              <TouchableOpacity style={styles.verMasGastosBtn} onPress={() => setGastosVisibles(v => v + 20)}>
+                <Text style={styles.verMasGastosText}>Ver más gastos</Text>
+              </TouchableOpacity>
+            )}
             <TouchableOpacity style={styles.exportarBtn} onPress={() => setExportModalVisible(true)}>
               <Text style={styles.exportarText}>Exportar</Text>
             </TouchableOpacity>
@@ -789,7 +910,9 @@ export default function DetalleGrupoScreen() {
                         b.monto > 0 ? styles.barPositivo : styles.barNegativo
                       ]} />
                     </View>
-                    <Text style={styles.barLabel}>{b.nombre}</Text>
+                    <Text style={styles.barLabel} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72}>
+                      {firstNameOr(b.nombre)}
+                    </Text>
                   </View>
                 ))}
               </View>
@@ -797,7 +920,9 @@ export default function DetalleGrupoScreen() {
                 <Text style={styles.porPersonaTitulo}>Por Persona</Text>
                 {balance.map((b) => (
                   <View key={b.nombre} style={styles.porPersonaRow}>
-                    <Text style={styles.porPersonaNombre}>{b.nombre}</Text>
+                    <Text style={styles.porPersonaNombre} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78}>
+                      {firstNameOr(b.nombre)}
+                    </Text>
                     <View style={styles.porPersonaBarBg}>
                       <View style={[
                         styles.porPersonaBarFill,
@@ -840,7 +965,7 @@ export default function DetalleGrupoScreen() {
                     ].map((d, i) => (
                       <View key={i} style={styles.destacadoCard}>
                         <Text style={styles.destacadoEmoji}>{d.emoji}</Text>
-                        <Text style={styles.destacadoNombre}>{d.persona.nombre}</Text>
+                        <Text style={styles.destacadoNombre}>{firstNameOr(d.persona.nombre)}</Text>
                         <Text style={styles.destacadoTitulo}>{d.titulo}</Text>
                       </View>
                     ))}
@@ -854,7 +979,7 @@ export default function DetalleGrupoScreen() {
                           <View style={[styles.rankingBadge, { backgroundColor: colores[i] }]}>
                             <Text style={styles.rankingPos}>{i + 1}</Text>
                           </View>
-                          <Text style={styles.rankingNombre}>{r.nombre}</Text>
+                          <Text style={styles.rankingNombre}>{firstNameOr(r.nombre)}</Text>
                           <Text style={styles.rankingTitulo}>{titulos[i]}</Text>
                         </View>
                       );
@@ -886,11 +1011,11 @@ export default function DetalleGrupoScreen() {
               return (
                 <View key={m.user_id} style={styles.miembroCard}>
                   <View style={[styles.miembroAvatar, { backgroundColor: m.color }]}>
-                    <Text style={styles.miembroInicial}>{m.nombre[0].toUpperCase()}</Text>
+                    <Text style={styles.miembroInicial}>{firstName(m.nombre)[0]?.toUpperCase() ?? '?'}</Text>
                   </View>
                   <View style={{ flex: 1 }}>
                     <View style={styles.miembroNombreRow}>
-                      <Text style={styles.miembroNombre}>{m.nombre}{esSelf ? ' (vos)' : ''}</Text>
+                      <Text style={styles.miembroNombre}>{firstNameOr(m.nombre)}{esSelf ? ' (vos)' : ''}</Text>
                       {esAdminMiembro && (
                         <View style={styles.adminBadge}>
                           <Text style={styles.adminBadgeText}>👑 Admin</Text>
@@ -902,7 +1027,7 @@ export default function DetalleGrupoScreen() {
                     {esAdmin && !esSelf && !esAdminMiembro && (
                       <TouchableOpacity
                         style={styles.agregarAmigoBtn}
-                        onPress={() => { hacerAdmin(id!, m.user_id); mostrarPopup('👑', '¡Admin asignado!', `${m.nombre} ahora es administrador del grupo.`); }}
+                        onPress={() => { hacerAdmin(id!, m.user_id); mostrarPopup('👑', '¡Admin asignado!', `${firstNameOr(m.nombre)} ahora es administrador del grupo.`); }}
                       >
                         <Text style={styles.agregarAmigoText}>+ Admin</Text>
                       </TouchableOpacity>
@@ -910,7 +1035,7 @@ export default function DetalleGrupoScreen() {
                     {esCreador && !esSelf && esAdminMiembro && (
                       <TouchableOpacity
                         style={[styles.agregarAmigoBtn, styles.agregarAmigoBtnActivo]}
-                        onPress={() => { quitarAdmin(id!, m.user_id); mostrarPopup('👤', 'Admin removido', `${m.nombre} ya no es administrador.`); }}
+                        onPress={() => { quitarAdmin(id!, m.user_id); mostrarPopup('👤', 'Admin removido', `${firstNameOr(m.nombre)} ya no es administrador.`); }}
                       >
                         <Text style={[styles.agregarAmigoText, styles.agregarAmigoTextActivo]}>✓ Admin</Text>
                       </TouchableOpacity>
@@ -924,7 +1049,7 @@ export default function DetalleGrupoScreen() {
                       esAmigo ? (
                         <TouchableOpacity
                           style={[styles.agregarAmigoBtn, styles.agregarAmigoBtnActivo]}
-                          onPress={() => setPopupEliminarAmigo({ visible: true, amistadId: amigoData.amistad_id, amigoUserId: m.user_id, amigoNombre: m.nombre })}
+                          onPress={() => setPopupEliminarAmigo({ visible: true, amistadId: amigoData.amistad_id, amigoUserId: m.user_id, amigoNombre: firstNameOr(m.nombre) })}
                         >
                           <Text style={[styles.agregarAmigoText, styles.agregarAmigoTextActivo]}>✓ Amigo</Text>
                         </TouchableOpacity>
@@ -937,6 +1062,12 @@ export default function DetalleGrupoScreen() {
                           <Text style={styles.agregarAmigoText}>+ Amigo</Text>
                         </TouchableOpacity>
                       )
+                    )}
+                    {puedeEliminarMiembro(m) && (
+                      <TouchableOpacity style={styles.expulsarBtn} onPress={() => setMiembroAEliminar({ user_id: m.user_id, nombre: m.nombre })}>
+                        <Ionicons name="person-remove-outline" size={13} color="#FF6B6B" />
+                        <Text style={styles.expulsarText}>Expulsar</Text>
+                      </TouchableOpacity>
                     )}
                   </View>
                 </View>
@@ -1048,6 +1179,44 @@ export default function DetalleGrupoScreen() {
               </View>
 
               <ScrollView showsVerticalScrollIndicator={false} keyboardDismissMode="on-drag" onScrollBeginDrag={Keyboard.dismiss} keyboardShouldPersistTaps="handled">
+                <Text style={styles.configSeccionTitulo}>Foto del grupo</Text>
+                {!esAdmin && (
+                  <Text style={styles.configNota}>Solo los administradores pueden cambiar la foto.</Text>
+                )}
+                <View style={styles.configFotoCard}>
+                  {configFotoUrl ? (
+                    <Image source={{ uri: configFotoUrl }} style={styles.configFotoPreview} contentFit="cover" />
+                  ) : (
+                    <View style={styles.configFotoPlaceholder}>
+                      <Ionicons name="people-outline" size={28} color="rgba(255,255,255,0.55)" />
+                    </View>
+                  )}
+                  <View style={styles.configFotoInfo}>
+                    <Text style={styles.configFotoTitulo}>
+                      {configFotoUrl ? 'Foto seleccionada' : 'Sin foto personalizada'}
+                    </Text>
+                    <Text style={styles.configFotoDesc}>
+                      Esta imagen aparece en Grupos, Mis grupos y el detalle del grupo.
+                    </Text>
+                    {esAdmin && (
+                      <View style={styles.configFotoActions}>
+                        <TouchableOpacity
+                          style={styles.configFotoAction}
+                          onPress={abrirConfigFotoOpciones}
+                          disabled={configFotoPickerActivo}
+                        >
+                          <Text style={styles.configFotoActionText}>{configFotoUrl ? 'Cambiar' : 'Agregar foto'}</Text>
+                        </TouchableOpacity>
+                        {configFotoUrl && (
+                          <TouchableOpacity style={styles.configFotoRemove} onPress={quitarConfigFoto}>
+                            <Text style={styles.configFotoRemoveText}>Quitar</Text>
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    )}
+                  </View>
+                </View>
+
                 <Text style={styles.configSeccionTitulo}>Monedas del grupo</Text>
                 {!esAdmin && (
                   <Text style={styles.configNota}>Solo los administradores pueden editar monedas.</Text>
@@ -1180,9 +1349,9 @@ export default function DetalleGrupoScreen() {
                   return (
                     <View key={m.user_id} style={styles.configMiembroRow}>
                       <View style={[styles.miembroAvatar, { backgroundColor: m.color, width: 36, height: 36, borderRadius: 18 }]}>
-                        <Text style={styles.miembroInicial}>{m.nombre[0].toUpperCase()}</Text>
+                        <Text style={styles.miembroInicial}>{firstName(m.nombre)[0]?.toUpperCase() ?? '?'}</Text>
                       </View>
-                      <Text style={styles.configMiembroNombre}>{m.nombre}{esSelf ? ' (vos)' : ''}</Text>
+                      <Text style={styles.configMiembroNombre}>{firstNameOr(m.nombre)}{esSelf ? ' (vos)' : ''}</Text>
                       {esAdminMiembro && (
                         <View style={styles.adminBadge}>
                           <Text style={styles.adminBadgeText}>👑 Admin</Text>
@@ -1219,6 +1388,14 @@ export default function DetalleGrupoScreen() {
           </View>
         </Modal>
 
+        <ImageSourceModal
+          visible={configFotoSourceModalVisible}
+          title="Foto del grupo"
+          disabled={configFotoPickerActivo}
+          onClose={cerrarConfigFotoOpciones}
+          onPick={pedirConfigFotoDesdeConfig}
+        />
+
         <Modal transparent animationType="fade" visible={exportModalVisible} onRequestClose={() => setExportModalVisible(false)}>
           <View style={styles.overlayModal}>
             <View style={styles.popupModal}>
@@ -1226,9 +1403,6 @@ export default function DetalleGrupoScreen() {
               <Text style={styles.popupModalTitulo}>Exportar gastos</Text>
               <Text style={styles.popupModalMensaje}>¿En qué formato querés exportar?</Text>
               <View style={{ width: '100%', gap: 10 }}>
-                <TouchableOpacity style={styles.exportOpcionBtn} onPress={exportarCSV}>
-                  <Text style={styles.exportOpcionText}>📊 Exportar como Excel (CSV)</Text>
-                </TouchableOpacity>
                 <TouchableOpacity style={[styles.exportOpcionBtn, { backgroundColor: '#4A9EFF' }]} onPress={exportarPDF}>
                   <Text style={styles.exportOpcionText}>📄 Exportar como PDF</Text>
                 </TouchableOpacity>
@@ -1239,6 +1413,14 @@ export default function DetalleGrupoScreen() {
             </View>
           </View>
         </Modal>
+
+        <ConfirmPopup
+          visible={configFotoPermisoDenegado}
+          emoji="🔒"
+          titulo="Permiso necesario"
+          mensaje="Necesitamos permiso para acceder a la camara o galeria."
+          onClose={() => setConfigFotoPermisoDenegado(false)}
+        />
 
         <ConfirmPopup
           visible={popup.visible}
@@ -1312,6 +1494,22 @@ export default function DetalleGrupoScreen() {
         />
 
         <ConfirmPopup
+          visible={popupConfirm.visible && popupConfirm.accion === 'eliminarGrupo'}
+          emoji="🗑️"
+          titulo="¿Eliminar grupo?"
+          mensaje={`Se borrará "${nombre ?? 'este grupo'}" con sus gastos, pagos y miembros. Esta acción no se puede deshacer.`}
+          confirmText="Eliminar"
+          onCancel={() => setPopupConfirm({ visible: false, accion: null })}
+          onClose={async () => {
+            if (!id) return;
+            const ok = await eliminarGrupo(id);
+            setPopupConfirm({ visible: false, accion: null });
+            if (ok) router.replace('/(tabs)/grupos');
+            else mostrarPopup('❌', 'No se pudo eliminar', 'Intentá de nuevo o revisá tu conexión.');
+          }}
+        />
+
+        <ConfirmPopup
           visible={popupEliminarAmigo?.visible ?? false}
           emoji="👤"
           titulo="¿Eliminar amigo?"
@@ -1328,6 +1526,96 @@ export default function DetalleGrupoScreen() {
 
         <InvitarSheet visible={invitarVisible} grupoId={id ?? ''} nombreGrupo={nombre ?? 'el grupo'} onClose={() => setInvitarVisible(false)} />
 
+        <ConfirmPopup
+          visible={!!gastoAEliminar}
+          emoji="🗑️"
+          titulo="¿Eliminar gasto?"
+          mensaje={`Se eliminará "${gastoAEliminar?.nombre ?? ''}" y los balances del grupo se recalcularán. Esta acción no se puede deshacer.`}
+          confirmText={eliminandoGasto ? 'Eliminando...' : 'Eliminar'}
+          onCancel={() => { if (!eliminandoGasto) setGastoAEliminar(null); }}
+          onClose={handleEliminarGasto}
+        />
+
+        <ConfirmPopup
+          visible={!!miembroAEliminar}
+          emoji="👋"
+          titulo="¿Eliminar miembro?"
+          mensaje={`${firstNameOr(miembroAEliminar?.nombre, '')} dejará de formar parte del grupo. Sus gastos registrados se mantienen en el historial.`}
+          confirmText={eliminandoMiembro ? 'Eliminando...' : 'Expulsar'}
+          onCancel={() => { if (!eliminandoMiembro) setMiembroAEliminar(null); }}
+          onClose={handleEliminarMiembro}
+        />
+
+        <Modal transparent animationType="fade" visible={!!gastoDetalle} onRequestClose={() => setGastoDetalle(null)}>
+          <View style={styles.overlayModal}>
+            {gastoDetalle && (() => {
+              const monedaOrigen = monedasMap[gastoDetalle.moneda] ?? { simbolo: '$', tasaARS: 1 };
+              const montoARS = gastoDetalle.monto * monedaOrigen.tasaARS;
+              const parteARS = gastoDetalle.participantes.length ? montoARS / gastoDetalle.participantes.length : 0;
+              return (
+                <View style={styles.gastoDetalleModal}>
+                  <View style={styles.gastoDetalleHeader}>
+                    <View style={styles.gastoDetalleIcon}>
+                      <Ionicons name="receipt-outline" size={24} color="#FFFFFF" />
+                    </View>
+                    <TouchableOpacity style={styles.gastoDetalleCerrar} onPress={() => setGastoDetalle(null)}>
+                      <Ionicons name="close" size={22} color="rgba(255,255,255,0.75)" />
+                    </TouchableOpacity>
+                  </View>
+                  <Text style={styles.gastoDetalleTitulo}>{gastoDetalle.nombre}</Text>
+                  <Text style={styles.gastoDetalleMonto}>
+                    {monedaOrigen.simbolo} {gastoDetalle.monto.toLocaleString('es-AR', { maximumFractionDigits: 2 })} {gastoDetalle.moneda}
+                  </Text>
+                  {gastoDetalle.moneda !== 'ARS' && (
+                    <Text style={styles.gastoDetalleSubMonto}>Equivale a ${Math.round(montoARS).toLocaleString('es-AR')} ARS</Text>
+                  )}
+
+                  <View style={styles.gastoDetalleGrid}>
+                    <View style={styles.gastoDetalleItem}>
+                      <Text style={styles.gastoDetalleLabel}>Lo pago</Text>
+                      <Text style={styles.gastoDetalleValor}>{firstNameOr(gastoDetalle.pagador)}</Text>
+                    </View>
+                    <View style={styles.gastoDetalleItem}>
+                      <Text style={styles.gastoDetalleLabel}>Fecha</Text>
+                      <Text style={styles.gastoDetalleValor}>{gastoDetalle.fecha}</Text>
+                    </View>
+                    <View style={styles.gastoDetalleItem}>
+                      <Text style={styles.gastoDetalleLabel}>Categoria</Text>
+                      <Text style={styles.gastoDetalleValor}>{gastoDetalle.categoria || 'Sin categoria'}</Text>
+                    </View>
+                    <View style={styles.gastoDetalleItem}>
+                      <Text style={styles.gastoDetalleLabel}>Parte por persona</Text>
+                      <Text style={styles.gastoDetalleValor}>${Math.round(parteARS).toLocaleString('es-AR')} ARS</Text>
+                    </View>
+                  </View>
+
+                  <Text style={styles.gastoDetalleSeccion}>Participantes</Text>
+                  <View style={styles.gastoDetalleParticipantes}>
+                    {gastoDetalle.participantes.map(p => (
+                      <View key={p} style={styles.chip}><Text style={styles.chipText}>{firstNameOr(p)}</Text></View>
+                    ))}
+                  </View>
+
+                  {gastoDetalle.fotoPath ? (
+                    <TouchableOpacity
+                      style={styles.gastoDetalleComprobanteBtn}
+                      onPress={() => abrirTicketDesdeDetalle(gastoDetalle.fotoPath!)}
+                    >
+                      <Ionicons name="image-outline" size={18} color="#FFFFFF" />
+                      <Text style={styles.gastoDetalleComprobanteText}>Ver comprobante</Text>
+                    </TouchableOpacity>
+                  ) : (
+                    <View style={styles.gastoDetalleSinComprobante}>
+                      <Ionicons name="document-outline" size={18} color="rgba(255,255,255,0.45)" />
+                      <Text style={styles.gastoDetalleSinComprobanteText}>Este gasto no tiene comprobante cargado.</Text>
+                    </View>
+                  )}
+                </View>
+              );
+            })()}
+          </View>
+        </Modal>
+
         <Modal transparent animationType="fade" visible={ticketVisible} onRequestClose={() => setTicketVisible(false)}>
           <View style={styles.ticketModalOverlay}>
             <TouchableOpacity style={styles.ticketCerrar} onPress={() => setTicketVisible(false)}>
@@ -1336,7 +1624,10 @@ export default function DetalleGrupoScreen() {
             {ticketCargando ? (
               <ActivityIndicator color="#FFFFFF" size="large" />
             ) : ticketUrl ? (
-              <Image source={{ uri: ticketUrl }} style={styles.ticketModalImg} contentFit="contain" />
+              <>
+                <ZoomableImage uri={ticketUrl} style={styles.ticketModalImg} />
+                <Text style={styles.ticketModalHint}>Pellizcá o tocá dos veces para hacer zoom</Text>
+              </>
             ) : (
               <Text style={styles.ticketModalError}>No se pudo cargar el comprobante.</Text>
             )}
@@ -1352,6 +1643,9 @@ const styles = StyleSheet.create({
   backEdgeZone: { position: 'absolute', left: 0, top: 130, bottom: 0, width: 40, zIndex: 50 },
   header: { paddingTop: 60, paddingHorizontal: 20, paddingBottom: 16, flexDirection: 'row', alignItems: 'center' },
   backBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center', marginRight: 8 },
+  titleWrap: { flex: 1, flexDirection: 'row', alignItems: 'center', minWidth: 0 },
+  headerPhoto: { width: 36, height: 36, borderRadius: 12, marginRight: 10, backgroundColor: 'rgba(255,255,255,0.08)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)' },
+  titleEmoji: { fontSize: 20, marginRight: 8 },
   title: { flex: 1, fontSize: 18, fontWeight: '700', color: '#FFFFFF' },
   tabsContainer: { paddingBottom: 0, borderBottomWidth: 1, borderBottomColor: 'rgba(255,255,255,0.08)' },
   tabs: { paddingHorizontal: 16, gap: 4 },
@@ -1380,12 +1674,41 @@ const styles = StyleSheet.create({
   chipText: { fontSize: 12, color: 'rgba(255,255,255,0.7)' },
   ticketLink: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 10 },
   ticketLinkText: { fontSize: 13, color: '#4A9EFF', fontWeight: '600' },
+  gastoAcciones: { flexDirection: 'row', justifyContent: 'flex-end', gap: 18, marginTop: 12, paddingTop: 10, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.07)' },
+  gastoAccionBtn: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  gastoAccionText: { fontSize: 13, color: '#4A9EFF', fontWeight: '600' },
+  gastoDetalleModal: {
+    width: '90%', maxWidth: 430, maxHeight: '86%',
+    backgroundColor: 'rgba(8,18,40,0.98)', borderRadius: 26,
+    padding: 22, borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)',
+  },
+  gastoDetalleHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
+  gastoDetalleIcon: { width: 46, height: 46, borderRadius: 16, backgroundColor: '#4A9EFF', alignItems: 'center', justifyContent: 'center' },
+  gastoDetalleCerrar: { width: 38, height: 38, borderRadius: 19, backgroundColor: 'rgba(255,255,255,0.08)', alignItems: 'center', justifyContent: 'center' },
+  gastoDetalleTitulo: { fontSize: 22, color: '#FFFFFF', fontWeight: '800', marginBottom: 6 },
+  gastoDetalleMonto: { fontSize: 24, color: '#FFFFFF', fontWeight: '800' },
+  gastoDetalleSubMonto: { fontSize: 13, color: 'rgba(255,255,255,0.45)', marginTop: 4 },
+  gastoDetalleGrid: { marginTop: 18, gap: 10 },
+  gastoDetalleItem: { backgroundColor: 'rgba(255,255,255,0.06)', borderRadius: 14, padding: 12, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)' },
+  gastoDetalleLabel: { fontSize: 11, color: 'rgba(255,255,255,0.42)', textTransform: 'uppercase', fontWeight: '700', marginBottom: 4 },
+  gastoDetalleValor: { fontSize: 14, color: '#FFFFFF', fontWeight: '600' },
+  gastoDetalleSeccion: { fontSize: 12, color: 'rgba(255,255,255,0.45)', textTransform: 'uppercase', fontWeight: '700', marginTop: 18, marginBottom: 10 },
+  gastoDetalleParticipantes: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  gastoDetalleComprobanteBtn: { marginTop: 20, backgroundColor: '#4A9EFF', borderRadius: 18, paddingVertical: 14, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8 },
+  gastoDetalleComprobanteText: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
+  gastoDetalleSinComprobante: { marginTop: 20, backgroundColor: 'rgba(255,255,255,0.06)', borderRadius: 18, padding: 14, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  gastoDetalleSinComprobanteText: { flex: 1, color: 'rgba(255,255,255,0.5)', fontSize: 13, fontWeight: '600' },
+  expulsarBtn: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 12, paddingVertical: 7, borderRadius: 50, borderWidth: 1, borderColor: 'rgba(255,107,107,0.4)', backgroundColor: 'rgba(255,107,107,0.12)' },
+  expulsarText: { fontSize: 13, color: '#FF6B6B', fontWeight: '600' },
   ticketModalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.92)', alignItems: 'center', justifyContent: 'center', padding: 16 },
   ticketCerrar: { position: 'absolute', top: 56, right: 20, width: 44, height: 44, borderRadius: 22, backgroundColor: 'rgba(255,255,255,0.12)', alignItems: 'center', justifyContent: 'center', zIndex: 10 },
   ticketModalImg: { width: '100%', height: '80%' },
+  ticketModalHint: { color: 'rgba(255,255,255,0.45)', fontSize: 12, marginTop: 14, textAlign: 'center' },
   ticketModalError: { color: 'rgba(255,255,255,0.7)', fontSize: 15 },
   exportarBtn: { backgroundColor: '#4A9EFF', borderRadius: 50, paddingVertical: 14, paddingHorizontal: 28, alignSelf: 'flex-start', marginTop: 8, marginBottom: 8 },
   exportarText: { color: '#FFFFFF', fontSize: 15, fontWeight: '700' },
+  verMasGastosBtn: { backgroundColor: 'rgba(255,255,255,0.08)', borderRadius: 50, paddingVertical: 13, paddingHorizontal: 22, alignSelf: 'center', marginTop: 4, marginBottom: 10, borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)' },
+  verMasGastosText: { color: 'rgba(255,255,255,0.82)', fontSize: 14, fontWeight: '700' },
   exportOpcionBtn: { backgroundColor: 'rgba(255,255,255,0.1)', borderRadius: 50, paddingVertical: 14, paddingHorizontal: 20, alignItems: 'center', width: '100%' },
   exportOpcionText: { color: '#FFFFFF', fontSize: 14, fontWeight: '700' },
   avatarCircle: { width: 36, height: 36, borderRadius: 18, backgroundColor: 'rgba(74,158,255,0.25)', alignItems: 'center', justifyContent: 'center', marginRight: 12 },
@@ -1412,14 +1735,14 @@ const styles = StyleSheet.create({
   bar: { width: 18, borderRadius: 4 },
   barPositivo: { backgroundColor: '#34D399' },
   barNegativo: { backgroundColor: '#FF4D4D' },
-  barLabel: { fontSize: 10, color: 'rgba(255,255,255,0.45)', marginTop: 4 },
+  barLabel: { fontSize: 10, color: 'rgba(255,255,255,0.45)', marginTop: 4, width: 58, textAlign: 'center' },
   porPersonaContainer: { marginTop: 8 },
   porPersonaTitulo: { fontSize: 15, fontWeight: '700', color: '#FFFFFF', marginBottom: 12 },
   porPersonaRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 10 },
-  porPersonaNombre: { fontSize: 13, color: 'rgba(255,255,255,0.8)', width: 44 },
+  porPersonaNombre: { fontSize: 13, color: 'rgba(255,255,255,0.8)', width: 78, flexShrink: 0 },
   porPersonaBarBg: { flex: 1, height: 10, backgroundColor: 'rgba(255,255,255,0.08)', borderRadius: 5, marginHorizontal: 8, overflow: 'hidden' },
   porPersonaBarFill: { height: '100%', borderRadius: 5 },
-  porPersonaMonto: { fontSize: 12, fontWeight: '600', width: 72, textAlign: 'right' },
+  porPersonaMonto: { fontSize: 12, fontWeight: '600', width: 82, textAlign: 'right' },
   montoPos: { color: '#34D399' },
   montoNeg: { color: '#FF4D4D' },
   destacadosGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 12 },
@@ -1534,6 +1857,24 @@ const styles = StyleSheet.create({
   configCerrar: { fontSize: 18, color: 'rgba(255,255,255,0.5)', padding: 4 },
   configSeccionTitulo: { fontSize: 13, fontWeight: '700', color: 'rgba(255,255,255,0.45)', marginBottom: 12, textTransform: 'uppercase', letterSpacing: 0.5 },
   configNota: { fontSize: 12, color: 'rgba(255,255,255,0.4)', marginBottom: 12, fontStyle: 'italic' },
+  configFotoCard: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    backgroundColor: 'rgba(255,255,255,0.06)', borderRadius: 14,
+    padding: 12, marginBottom: 24, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)',
+  },
+  configFotoPreview: { width: 76, height: 76, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.08)' },
+  configFotoPlaceholder: {
+    width: 76, height: 76, borderRadius: 18, alignItems: 'center', justifyContent: 'center',
+    backgroundColor: 'rgba(74,158,255,0.14)', borderWidth: 1, borderColor: 'rgba(74,158,255,0.22)',
+  },
+  configFotoInfo: { flex: 1, minWidth: 0 },
+  configFotoTitulo: { fontSize: 14, color: '#FFFFFF', fontWeight: '700', marginBottom: 3 },
+  configFotoDesc: { fontSize: 12, color: 'rgba(255,255,255,0.45)', lineHeight: 16 },
+  configFotoActions: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10, flexWrap: 'wrap' },
+  configFotoAction: { backgroundColor: '#4A9EFF', borderRadius: 18, paddingHorizontal: 14, paddingVertical: 8 },
+  configFotoActionText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
+  configFotoRemove: { borderRadius: 18, paddingHorizontal: 12, paddingVertical: 8, backgroundColor: 'rgba(255,77,77,0.12)', borderWidth: 1, borderColor: 'rgba(255,77,77,0.25)' },
+  configFotoRemoveText: { color: '#FF6B6B', fontSize: 12, fontWeight: '700' },
   configMonedaCard: { backgroundColor: 'rgba(255,255,255,0.06)', borderRadius: 12, padding: 12, marginBottom: 8, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)' },
   configMonedaCardHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 8, gap: 10 },
   configMonedaBadge: { backgroundColor: '#4A9EFF', borderRadius: 8, paddingHorizontal: 8, paddingVertical: 4 },

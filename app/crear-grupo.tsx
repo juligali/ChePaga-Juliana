@@ -1,10 +1,15 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, ScrollView, Keyboard, ImageBackground } from 'react-native';
+import { Image } from 'expo-image';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { Moneda } from '@/store/useGruposStore';
 import ConfirmPopup from '@/components/ConfirmPopup';
 import { fetchRatesMap } from '@/lib/ratesCache';
+import { ImagenElegida } from '@/lib/ticketImage';
+import ImageSourceModal from '@/components/ImageSourceModal';
+import { useImagePicker } from '@/hooks/useImagePicker';
+import { usePendingGroupPhotoStore } from '@/store/usePendingGroupPhotoStore';
 
 const BG = require('@/assets/images/bg.png');
 const categorias = ['Viaje', 'Evento', 'Otro'];
@@ -29,9 +34,19 @@ export default function CrearGrupoScreen() {
   const [tasasInput, setTasasInput] = useState<Record<string, string>>({ ARS: '1' });
   const [tasasModo, setTasasModo] = useState<Record<string, 'auto' | 'manual'>>({});
   const [errorMonedas, setErrorMonedas] = useState('');
-  const [popupProx, setPopupProx] = useState(false);
   const [tipoOtro, setTipoOtro] = useState('');
   const [errorOtro, setErrorOtro] = useState('');
+  const [foto, setFoto] = useState<ImagenElegida | null>(null);
+  const setPendingGroupPhoto = usePendingGroupPhotoStore(s => s.setFoto);
+  const handleFotoElegida = useCallback((imagen: ImagenElegida) => setFoto(imagen), []);
+  const {
+    sourceModalVisible: fotoSourceModal,
+    setSourceModalVisible: setFotoSourceModal,
+    pedirImagen: pedirFoto,
+    pickerActivo,
+    permisoDenegado,
+    setPermisoDenegado,
+  } = useImagePicker(handleFotoElegida);
 
   const fetchTasaParaCodigo = (codigo: string) => {
     fetchRatesMap().then(mapa => {
@@ -71,6 +86,7 @@ export default function CrearGrupoScreen() {
       const moneda = MONEDAS_DISPONIBLES.find(m => m.codigo === codigo)!;
       return { ...moneda, tasaARS: Number(tasasInput[codigo]), tasaAuto: codigo !== 'ARS' ? tasasModo[codigo] !== 'manual' : undefined };
     });
+    setPendingGroupPhoto(foto);
     router.push({ pathname: '/agregar-participantes', params: { nombreGrupo: nombre.trim(), categoria: categoria === 'Otro' ? tipoOtro.trim() : categoria, monedas: JSON.stringify(monedasConTasas) } });
   };
 
@@ -107,10 +123,27 @@ export default function CrearGrupoScreen() {
             />
             {error ? <Text style={styles.errorText}>{error}</Text> : null}
 
-            <TouchableOpacity style={styles.fotoBox} onPress={() => setPopupProx(true)}>
-              <Ionicons name="camera-outline" size={28} color="rgba(255,255,255,0.3)" />
-              <Text style={styles.fotoText}>Agregar Foto</Text>
-            </TouchableOpacity>
+            {foto ? (
+              <View style={styles.fotoPreviewWrap}>
+                <Image source={{ uri: foto.uri }} style={styles.fotoPreview} contentFit="cover" />
+                <View style={styles.fotoPreviewInfo}>
+                  <Text style={styles.fotoPreviewTitle}>Foto del grupo</Text>
+                  <View style={styles.fotoActions}>
+                    <TouchableOpacity onPress={() => setFotoSourceModal(true)}>
+                      <Text style={styles.fotoActionText}>Cambiar</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity onPress={() => setFoto(null)}>
+                      <Text style={[styles.fotoActionText, { color: '#FF4D4D' }]}>Quitar</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              </View>
+            ) : (
+              <TouchableOpacity style={styles.fotoBox} onPress={() => setFotoSourceModal(true)}>
+                <Ionicons name="camera-outline" size={28} color="rgba(255,255,255,0.3)" />
+                <Text style={styles.fotoText}>Agregar Foto</Text>
+              </TouchableOpacity>
+            )}
 
             <Text style={styles.label}>Tipo de grupo</Text>
             <View style={styles.categoriasRow}>
@@ -237,7 +270,14 @@ export default function CrearGrupoScreen() {
         </ScrollView>
       )}
 
-      <ConfirmPopup visible={popupProx} emoji="🚀" titulo="¡Próximamente!" mensaje="Esta función estará disponible en la próxima versión de ChePaga." onClose={() => setPopupProx(false)} />
+      <ConfirmPopup visible={permisoDenegado} emoji="🔒" titulo="Permiso necesario" mensaje="Para agregar una foto al grupo, habilitá el acceso a la cámara o las fotos desde la configuración de tu teléfono." onClose={() => setPermisoDenegado(false)} />
+      <ImageSourceModal
+        visible={fotoSourceModal}
+        title="Foto del grupo"
+        disabled={pickerActivo}
+        onClose={() => setFotoSourceModal(false)}
+        onPick={pedirFoto}
+      />
     </ImageBackground>
   );
 }
@@ -274,6 +314,16 @@ const styles = StyleSheet.create({
     height: 100, backgroundColor: 'rgba(255,255,255,0.04)', marginVertical: 16,
   },
   fotoText: { color: 'rgba(255,255,255,0.4)', fontSize: 14 },
+  fotoPreviewWrap: {
+    flexDirection: 'row', alignItems: 'center', gap: 14,
+    borderRadius: 16, borderWidth: 1, borderColor: 'rgba(74,158,255,0.28)',
+    backgroundColor: 'rgba(74,158,255,0.1)', padding: 10, marginVertical: 16,
+  },
+  fotoPreview: { width: 78, height: 78, borderRadius: 14, backgroundColor: 'rgba(255,255,255,0.08)' },
+  fotoPreviewInfo: { flex: 1 },
+  fotoPreviewTitle: { color: '#FFFFFF', fontSize: 15, fontWeight: '700' },
+  fotoActions: { flexDirection: 'row', gap: 18, marginTop: 8 },
+  fotoActionText: { color: '#4A9EFF', fontSize: 14, fontWeight: '700' },
   categoriasRow: { flexDirection: 'row', gap: 10, marginTop: 8, marginBottom: 4 },
   categoriaChip: {
     paddingHorizontal: 18, paddingVertical: 10, borderRadius: 20,

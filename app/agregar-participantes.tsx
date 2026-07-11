@@ -8,6 +8,9 @@ import { shareViaWhatsApp, shareInvite, copyInviteLink } from '@/lib/invite';
 import { useUserStore } from '@/store/useUserStore';
 import { useGruposStore } from '@/store/useGruposStore';
 import { useAmistadStore } from '@/store/useAmistadStore';
+import { uploadTicket } from '@/lib/ticketImage';
+import { usePendingGroupPhotoStore } from '@/store/usePendingGroupPhotoStore';
+import { firstName, firstNameOr } from '@/lib/displayName';
 
 const BG = require('@/assets/images/bg.png');
 const COLORES = ['#9B8EC4', '#7BC4B8', '#6BAED6', '#5BAA9F', '#C084C0', '#4A6580', '#6BAA9F'];
@@ -30,6 +33,8 @@ export default function AgregarParticipantesScreen() {
   const nombreUsuario = useUserStore(s => s.nombre);
   const cargarGrupos = useGruposStore(s => s.cargarGrupos);
   const { amigos, enviarSolicitud, solicitudesEnviadas: enviadas } = useAmistadStore();
+  const fotoGrupo = usePendingGroupPhotoStore(s => s.foto);
+  const clearFotoGrupo = usePendingGroupPhotoStore(s => s.clearFoto);
 
   const [grupoId, setGrupoId] = useState<string | null>(grupoIdParam ?? null);
   const [creandoGrupo, setCreandoGrupo] = useState(modo !== 'agregar');
@@ -61,6 +66,18 @@ export default function AgregarParticipantesScreen() {
       const { error: insertErr } = await supabase.from('grupos').insert({ id: nuevoId, nombre: nombreGrupo, categoria, monedas: monedaParseada, creador_id: userId });
       if (insertErr) { setError('No se pudo crear el grupo. Volvé e intentá de nuevo.'); setCreandoGrupo(false); return; }
       await supabase.from('grupo_miembros').insert({ grupo_id: nuevoId, user_id: userId, nombre: nombreUsuario, es_admin: true });
+      if (fotoGrupo) {
+        try {
+          const fotoPath = await uploadTicket(userId, nuevoId, fotoGrupo.base64);
+          if (fotoPath) {
+            const monedasConFoto = monedaParseada.map((m: any, idx: number) => idx === 0 ? { ...m, fotoPath } : m);
+            await supabase.from('grupos').update({ monedas: monedasConFoto }).eq('id', nuevoId);
+          }
+        } catch {
+          // Si la foto falla, el grupo se crea igual para no bloquear el flujo principal.
+        }
+      }
+      clearFotoGrupo();
       setGrupoId(nuevoId);
       setCreandoGrupo(false);
     };
@@ -169,10 +186,10 @@ export default function AgregarParticipantesScreen() {
         {resultado && !yaEsAmigo && (
           <View style={styles.amigoItem}>
             <View style={[styles.avatarCircle, { backgroundColor: COLORES[0] }]}>
-              <Text style={styles.avatarLetra}>{resultado.nombre[0].toUpperCase()}</Text>
+              <Text style={styles.avatarLetra}>{firstName(resultado.nombre)[0]?.toUpperCase() ?? '?'}</Text>
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={styles.amigoNombre}>{resultado.nombre}</Text>
+              <Text style={styles.amigoNombre}>{firstNameOr(resultado.nombre)}</Text>
               <Text style={styles.usernameTag}>@{resultado.username}</Text>
             </View>
             <TouchableOpacity
@@ -189,10 +206,10 @@ export default function AgregarParticipantesScreen() {
         {resultado && yaEsAmigo && (
           <View style={styles.amigoItem}>
             <View style={[styles.avatarCircle, { backgroundColor: COLORES[0] }]}>
-              <Text style={styles.avatarLetra}>{resultado.nombre[0].toUpperCase()}</Text>
+              <Text style={styles.avatarLetra}>{firstName(resultado.nombre)[0]?.toUpperCase() ?? '?'}</Text>
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={styles.amigoNombre}>{resultado.nombre}</Text>
+              <Text style={styles.amigoNombre}>{firstNameOr(resultado.nombre)}</Text>
               <Text style={styles.usernameTag}>@{resultado.username}</Text>
             </View>
             <View style={styles.yaAmigoTag}>
@@ -229,10 +246,10 @@ export default function AgregarParticipantesScreen() {
             return (
               <TouchableOpacity key={amigo.id} style={[styles.amigoItem, seleccionado && styles.amigoItemActivo]} onPress={() => toggleSeleccionado(amigo)}>
                 <View style={[styles.avatarCircle, { backgroundColor: COLORES[i % COLORES.length] }]}>
-                  <Text style={styles.avatarLetra}>{amigo.nombre[0].toUpperCase()}</Text>
+                  <Text style={styles.avatarLetra}>{firstName(amigo.nombre)[0]?.toUpperCase() ?? '?'}</Text>
                 </View>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.amigoNombre}>{amigo.nombre}</Text>
+                  <Text style={styles.amigoNombre}>{firstNameOr(amigo.nombre)}</Text>
                   {amigo.username ? <Text style={styles.usernameTag}>@{amigo.username}</Text> : null}
                 </View>
                 <View style={[styles.checkbox, seleccionado && styles.checkboxActivo]}>
@@ -250,9 +267,9 @@ export default function AgregarParticipantesScreen() {
               {seleccionados.map((u, i) => (
                 <View key={u.id} style={styles.seleccionadoChip}>
                   <View style={[styles.chipAvatar, { backgroundColor: COLORES[i % COLORES.length] }]}>
-                    <Text style={styles.chipLetra}>{u.nombre[0].toUpperCase()}</Text>
+                    <Text style={styles.chipLetra}>{firstName(u.nombre)[0]?.toUpperCase() ?? '?'}</Text>
                   </View>
-                  <Text style={styles.chipNombre}>{u.nombre}</Text>
+                  <Text style={styles.chipNombre}>{firstNameOr(u.nombre)}</Text>
                   <TouchableOpacity onPress={() => toggleSeleccionado(u)}>
                     <Ionicons name="close" size={14} color="rgba(255,255,255,0.5)" />
                   </TouchableOpacity>

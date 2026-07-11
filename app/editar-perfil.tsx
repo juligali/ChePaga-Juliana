@@ -1,19 +1,25 @@
 import { useState, useEffect, useCallback } from 'react';
-import { useFocusEffect } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, ScrollView, ActivityIndicator, KeyboardAvoidingView, Platform, ImageBackground } from 'react-native';
-import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import ConfirmPopup from '@/components/ConfirmPopup';
 import { esTelefonoValido, esFechaValida, formatearFechaInput } from '@/utils/validaciones';
 import SwipeBackWrapper from '@/components/SwipeBackWrapper';
 import { useUserStore } from '@/store/useUserStore';
 import { supabase } from '@/lib/supabase';
+import { firstName, firstNameOr } from '@/lib/displayName';
 
 const BG = require('@/assets/images/bg.png');
 
 export default function EditarPerfilScreen() {
   const router = useRouter();
   const cargarPerfil = useUserStore(s => s.cargarPerfil);
+  const storeNombre = useUserStore(s => s.nombre);
+  const storeUsername = useUserStore(s => s.username);
+  const storeTelefono = useUserStore(s => s.telefono);
+  const storeFechaNacimiento = useUserStore(s => s.fechaNacimiento);
+  const storeGenero = useUserStore(s => s.genero);
+  const storeEmail = useUserStore(s => s.email);
 
   const [nombre, setNombre] = useState('');
   const [username, setUsername] = useState('');
@@ -29,25 +35,59 @@ export default function EditarPerfilScreen() {
   const [desvinculando, setDesvinculando] = useState(false);
   const [popupDesvincular, setPopupDesvincular] = useState(false);
 
+  const aplicarDatosGuardados = useCallback((datos: {
+    nombre?: string | null;
+    username?: string | null;
+    telefono?: string | null;
+    fecha_nacimiento?: string | null;
+    genero?: 'masculino' | 'femenino' | 'otro' | null;
+    email?: string | null;
+  }) => {
+    setNombre(datos.nombre ?? '');
+    setUsername(datos.username ?? '');
+    setNumero(datos.telefono ?? '');
+    setFecha(datos.fecha_nacimiento ?? '');
+    setGenero(datos.genero ?? null);
+    if (datos.email) setMail(datos.email);
+  }, []);
+
+  useEffect(() => {
+    aplicarDatosGuardados({
+      nombre: storeNombre,
+      username: storeUsername,
+      telefono: storeTelefono,
+      fecha_nacimiento: storeFechaNacimiento,
+      genero: storeGenero,
+      email: storeEmail,
+    });
+  }, [aplicarDatosGuardados, storeEmail, storeFechaNacimiento, storeGenero, storeNombre, storeTelefono, storeUsername]);
+
   const cargarDatos = useCallback(async () => {
+    setCargandoPerfil(true);
+    aplicarDatosGuardados({
+      nombre: storeNombre,
+      username: storeUsername,
+      telefono: storeTelefono,
+      fecha_nacimiento: storeFechaNacimiento,
+      genero: storeGenero,
+      email: storeEmail,
+    });
+
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) { setCargandoPerfil(false); return; }
     if (user.email) setMail(user.email);
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('profiles')
       .select('nombre, username, telefono, fecha_nacimiento, genero, mp_user_id')
       .eq('id', user.id)
       .maybeSingle();
-    if (data) {
-      if (data.nombre) setNombre(data.nombre);
-      if (data.username) setUsername(data.username);
-      if (data.telefono) setNumero(data.telefono);
-      if (data.fecha_nacimiento) setFecha(data.fecha_nacimiento);
-      if (data.genero) setGenero(data.genero);
+
+    if (!error && data) {
+      aplicarDatosGuardados({ ...data, email: user.email });
       setMpVinculado(!!data.mp_user_id);
     }
     setCargandoPerfil(false);
-  }, []);
+  }, [aplicarDatosGuardados, storeEmail, storeFechaNacimiento, storeGenero, storeNombre, storeTelefono, storeUsername]);
 
   useFocusEffect(useCallback(() => { cargarDatos(); }, [cargarDatos]));
 
@@ -101,7 +141,7 @@ export default function EditarPerfilScreen() {
     setPopupDesvincular(false);
   };
 
-  const inicial = nombre ? nombre[0].toUpperCase() : '?';
+  const inicial = firstName(nombre)[0]?.toUpperCase() ?? '?';
 
   return (
     <SwipeBackWrapper>
@@ -120,7 +160,7 @@ export default function EditarPerfilScreen() {
               <View style={styles.avatarCircle}>
                 <Text style={styles.avatarLetra}>{inicial}</Text>
               </View>
-              <Text style={styles.nombre}>{nombre || 'Mi perfil'}</Text>
+              <Text style={styles.nombre}>{firstNameOr(nombre, 'Mi perfil')}</Text>
               {username ? <Text style={styles.usernameLabel}>@{username}</Text> : null}
             </View>
 
@@ -235,7 +275,7 @@ const styles = StyleSheet.create({
   scrollContent: { paddingHorizontal: 20, paddingTop: 4 },
 
   avatarContainer: { alignItems: 'center', marginBottom: 20 },
-  avatarCircle: { width: 80, height: 80, borderRadius: 40, backgroundColor: 'rgba(74,158,255,0.2)', alignItems: 'center', justifyContent: 'center', marginBottom: 10, borderWidth: 2, borderColor: 'rgba(74,158,255,0.4)' },
+  avatarCircle: { width: 80, height: 80, borderRadius: 40, backgroundColor: 'rgba(74,158,255,0.2)', alignItems: 'center', justifyContent: 'center', marginBottom: 10 },
   avatarLetra: { fontSize: 32, fontWeight: '700', color: '#FFFFFF' },
   nombre: { fontSize: 17, fontWeight: '700', color: '#FFFFFF' },
   usernameLabel: { fontSize: 13, color: 'rgba(255,255,255,0.45)', marginTop: 2 },
