@@ -116,6 +116,7 @@ function TabsContent() {
         ref={pagerRef}
         style={styles.pager}
         initialPage={0}
+        scrollEnabled={false}
         overdrag={false}
         pageMargin={0}
         offscreenPageLimit={1}

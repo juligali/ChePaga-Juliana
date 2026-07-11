@@ -2,7 +2,7 @@ import { View, ScrollView } from 'react-native';
 import { forwardRef, useImperativeHandle } from 'react';
 
 // Web fallback for react-native-pager-view (not supported on web)
-const PagerViewCompat = forwardRef(({ children, style, initialPage = 0, onPageSelected }: any, ref) => {
+const PagerViewCompat = forwardRef(({ children, style, initialPage = 0, scrollEnabled = true }: any, ref) => {
   useImperativeHandle(ref, () => ({
     setPage: () => {},
     setPageWithoutAnimation: () => {},
@@ -11,7 +11,7 @@ const PagerViewCompat = forwardRef(({ children, style, initialPage = 0, onPageSe
   const pages = Array.isArray(children) ? children : [children];
 
   return (
-    <ScrollView horizontal pagingEnabled style={style}>
+    <ScrollView horizontal pagingEnabled scrollEnabled={scrollEnabled} style={style}>
       {pages.map((page: any, i: number) => (
         <View key={i} style={{ flex: 1 }}>
           {page}
