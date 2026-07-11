@@ -47,7 +47,6 @@ function TabsContent() {
   const router = useRouter();
   const [activeIdx, setActiveIdx] = useState(0);
   const [accionesVisible, setAccionesVisible] = useState(false);
-  const ActivePage = PAGES[activeIdx]?.component ?? HomeScreen;
 
   const { startTour } = useTour();
   const tourRefs = {
@@ -109,8 +108,20 @@ function TabsContent() {
 
   return (
     <View style={styles.root}>
-      <View style={styles.page}>
-        <ActivePage />
+      <View style={styles.pagesWrap}>
+        {PAGES.map((page, index) => {
+          const PageComponent = page.component;
+          const isVisible = index === activeIdx;
+          return (
+            <View
+              key={page.key}
+              style={[styles.page, isVisible ? styles.pageVisible : styles.pageHidden]}
+              pointerEvents={isVisible ? 'auto' : 'none'}
+            >
+              <PageComponent />
+            </View>
+          );
+        })}
       </View>
 
       <View style={styles.tabBarWrap}>
@@ -197,7 +208,10 @@ function TabsContent() {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: '#050816' },
-  page: { flex: 1 },
+  pagesWrap: { flex: 1, backgroundColor: '#050816' },
+  page: { ...StyleSheet.absoluteFillObject },
+  pageVisible: { opacity: 1, zIndex: 1 },
+  pageHidden: { opacity: 0, zIndex: 0 },
 
   tabBarWrap: {
     position: 'absolute',
