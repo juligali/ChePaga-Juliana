@@ -2,7 +2,6 @@ import { useState, useEffect } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Modal } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import Animated, { runOnJS, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { useAmistadStore } from '@/store/useAmistadStore';
 import { useNotificacionesStore } from '@/store/useNotificacionesStore';
 import { useGruposStore } from '@/store/useGruposStore';
@@ -49,10 +48,6 @@ function TabsContent() {
   const [activeIdx, setActiveIdx] = useState(0);
   const [accionesVisible, setAccionesVisible] = useState(false);
   const ActivePage = PAGES[activeIdx]?.component ?? HomeScreen;
-  const screenOpacity = useSharedValue(1);
-  const screenAnimatedStyle = useAnimatedStyle(() => ({
-    opacity: screenOpacity.value,
-  }));
 
   const { startTour } = useTour();
   const tourRefs = {
@@ -109,18 +104,14 @@ function TabsContent() {
   }, [userId, grupos]);
 
   const goTo = (idx: number) => {
-    if (idx === activeIdx) return;
-    screenOpacity.value = withTiming(0, { duration: 120 }, () => {
-      runOnJS(setActiveIdx)(idx);
-      screenOpacity.value = withTiming(1, { duration: 180 });
-    });
+    setActiveIdx(idx);
   };
 
   return (
     <View style={styles.root}>
-      <Animated.View style={[styles.page, screenAnimatedStyle]}>
+      <View style={styles.page}>
         <ActivePage />
-      </Animated.View>
+      </View>
 
       <View style={styles.tabBarWrap}>
         <View style={styles.tabBarInner}>
