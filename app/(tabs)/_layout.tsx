@@ -1,7 +1,6 @@
-import { useRef, useState, useEffect } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Modal, useWindowDimensions } from 'react-native';
+import { useState, useEffect } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, Modal } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import PagerView from '@/components/PagerViewCompat';
 import { useRouter } from 'expo-router';
 import { useAmistadStore } from '@/store/useAmistadStore';
 import { useNotificacionesStore } from '@/store/useNotificacionesStore';
@@ -46,10 +45,9 @@ export default function TabLayout() {
 
 function TabsContent() {
   const router = useRouter();
-  const { width: screenWidth } = useWindowDimensions();
-  const pagerRef = useRef<PagerView>(null);
   const [activeIdx, setActiveIdx] = useState(0);
   const [accionesVisible, setAccionesVisible] = useState(false);
+  const ActivePage = PAGES[activeIdx]?.component ?? HomeScreen;
 
   const { startTour } = useTour();
   const tourRefs = {
@@ -106,28 +104,14 @@ function TabsContent() {
   }, [userId, grupos]);
 
   const goTo = (idx: number) => {
-    pagerRef.current?.setPage(idx);
     setActiveIdx(idx);
   };
 
   return (
     <View style={styles.root}>
-      <PagerView
-        ref={pagerRef}
-        style={styles.pager}
-        initialPage={0}
-        scrollEnabled={false}
-        overdrag={false}
-        pageMargin={0}
-        offscreenPageLimit={1}
-        onPageSelected={e => setActiveIdx(e.nativeEvent.position)}
-      >
-        {PAGES.map((page) => (
-          <View key={page.key} collapsable={false} style={[styles.page, { width: screenWidth }]}>
-            <page.component />
-          </View>
-        ))}
-      </PagerView>
+      <View style={styles.page}>
+        <ActivePage />
+      </View>
 
       <View style={styles.tabBarWrap}>
         <View style={styles.tabBarInner}>
@@ -213,7 +197,6 @@ function TabsContent() {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: '#050816' },
-  pager: { flex: 1 },
   page: { flex: 1 },
 
   tabBarWrap: {
