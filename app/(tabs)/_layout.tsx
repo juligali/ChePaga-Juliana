@@ -218,6 +218,8 @@ const styles = StyleSheet.create({
     left: 16,
     right: 16,
     bottom: 18,
+    zIndex: 20,
+    elevation: 20,
     height: 58,
     borderRadius: 29,
     borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)',
@@ -247,7 +249,7 @@ const styles = StyleSheet.create({
   },
   badgeText: { color: '#FFFFFF', fontSize: 10, fontWeight: '700' },
 
-  overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.65)', justifyContent: 'flex-end' },
+  overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.65)', justifyContent: 'flex-end', zIndex: 30, elevation: 30 },
   sheet: {
     backgroundColor: 'rgba(8,18,40,0.97)',
     borderTopLeftRadius: 28, borderTopRightRadius: 28,
